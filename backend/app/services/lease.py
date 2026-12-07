@@ -1,6 +1,75 @@
 from __future__ import annotations
+
 from app.db import db
 from app.services.common import add_seconds, ip_from_pool, now, row, rows
+
+# 续租锚点两档（规矩只归续租鼓的拨位）：
+#   now —— 从提交时刻起算一档租约秒：新到期 = 提交时刻 + 租约秒
+#   old —— 从原到期 exp-old 叠一档租约秒：新到期 = exp-old + 租约秒
+ANCHOR_NOW = "now"
+ANCHOR_OLD = "old"
+ANCHOR_MODES = {
+    ANCHOR_NOW: {"档位": ANCHOR_NOW, "档名": "从现在起算", "公式": "新到期 = 提交时刻 + 租约秒"},
+    ANCHOR_OLD: {"档位": ANCHOR_OLD, "档名": "从原到期叠", "公式": "新到期 = exp-old + 租约秒"},
+}
+# 拨位入参的中文/别名归一
+ANCHOR_ALIASES = {
+    "now": ANCHOR_NOW,
+    "从现在起算": ANCHOR_NOW,
+    "从现在": ANCHOR_NOW,
+    "提交时刻起算": ANCHOR_NOW,
+    "提交起算": ANCHOR_NOW,
+    "now-anchor": ANCHOR_NOW,
+    "old": ANCHOR_OLD,
+    "old-expire": ANCHOR_OLD,
+    "从原到期叠": ANCHOR_OLD,
+    "从原到期叠加": ANCHOR_OLD,
+    "原到期叠": ANCHOR_OLD,
+    "原到期": ANCHOR_OLD,
+    "exp-old": ANCHOR_OLD,
+    "expold": ANCHOR_OLD,
+}
+DEFAULT_ANCHOR = ANCHOR_NOW
+
+
+def normalize_anchor(value: str | None) -> str:
+    if value is None:
+        return DEFAULT_ANCHOR
+    key = str(value).strip().lower()
+    if key in ANCHOR_ALIASES:
+        return ANCHOR_ALIASES[key]
+    if str(value).strip() in ANCHOR_ALIASES:
+        return ANCHOR_ALIASES[str(value).strip()]
+    raise ValueError(f"未知续租锚点档：{value}")
+
+
+def anchor_view(mode: str) -> dict:
+    m = ANCHOR_MODES[mode]
+    return {**m, "可选": [ANCHOR_MODES[ANCHOR_NOW], ANCHOR_MODES[ANCHOR_OLD]]}
+
+
+def _anchor_mode(conn) -> str:
+    r = conn.execute("SELECT mode FROM renew_anchor WHERE id=1").fetchone()
+    if r and r["mode"] in ANCHOR_MODES:
+        return r["mode"]
+    return DEFAULT_ANCHOR
+
+
+def get_anchor() -> dict:
+    with db() as conn:
+        return anchor_view(_anchor_mode(conn))
+
+
+def set_anchor(value: str) -> dict:
+    mode = normalize_anchor(value)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO renew_anchor(id, mode) VALUES (1, ?) "
+            "ON CONFLICT(id) DO UPDATE SET mode=excluded.mode",
+            (mode,),
+        )
+        log(conn, "锚点", f"续租锚点拨位→{ANCHOR_MODES[mode]['档名']}({mode})")
+        return anchor_view(mode)
 
 
 def log(conn, kind: str, detail: str) -> None:
@@ -236,21 +305,64 @@ def renew(lease_id: int, kind: str = "T1") -> dict:
         lease_sec = int(pol["lease_sec"])
         t1 = int(lease_sec * float(pol["t1_ratio"]))
         t2 = int(lease_sec * float(pol["t2_ratio"]))
-        t0 = now()
+        # 一次续租只守一条锚点规矩：拨位在本事务内读取，全笔只用这一档
+        mode = _anchor_mode(conn)
+        mode_label = ANCHOR_MODES[mode]["档名"]
+        t_submit = now()  # 提交时刻（服务端时钟，秒级取整）
+        exp_old = lease["expire_at"]  # 抄账用：续租前授址簿上的原到期
+        if mode == ANCHOR_OLD:
+            # 从原到期叠一档：新到期 = exp-old + 租约秒（不收缩到提交时刻起算）
+            new_expire = add_seconds(exp_old, lease_sec)
+            anchor_base = exp_old
+        else:
+            # 从现在起算一档：新到期 = 提交时刻 + 租约秒（不把 exp-old 的剩余叠进来）
+            new_expire = add_seconds(t_submit, lease_sec)
+            anchor_base = t_submit
         conn.execute(
             "UPDATE leases SET state='续租中', bound_at=?, t1_at=?, t2_at=?, expire_at=? WHERE id=?",
-            (t0, add_seconds(t0, t1), add_seconds(t0, t2), add_seconds(t0, lease_sec), lease_id),
+            (t_submit, add_seconds(t_submit, t1), add_seconds(t_submit, t2), new_expire, lease_id),
         )
         conn.execute(
             "UPDATE leases SET state='绑定' WHERE id=?",
             (lease_id,),
         )
-        conn.execute(
-            "INSERT INTO renewals(lease_id, kind, result, detail, at) VALUES (?,?,?,?,?)",
-            (lease_id, kind, "成功", f"新到期 {add_seconds(t0, lease_sec)}", t0),
+        detail = (
+            f"锚点={mode_label}({mode})｜exp-old={exp_old}｜提交={t_submit}｜"
+            f"租约秒={lease_sec}｜锚点基={anchor_base}｜新到期={new_expire}"
         )
-        log(conn, "续租", f"lease={lease_id} kind={kind}")
-        return {"结果": "完成", "租约ID": lease_id, "到期": add_seconds(t0, lease_sec)}
+        conn.execute(
+            "INSERT INTO renewals(lease_id, kind, result, detail, at, anchor, expire_old, submit_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (lease_id, kind, "成功", detail, t_submit, mode, exp_old, t_submit),
+        )
+        # 占用映旁读同步：同 IP 租约续租后占用行刷新脉搏时间，IP/租约绑定不变
+        client = row(conn.execute("SELECT mac FROM clients WHERE id=?", (lease["client_id"],)).fetchone())
+        mac = client["mac"] if client else None
+        conn.execute(
+            "INSERT INTO occupancy(ip, lease_id, client_mac, state, at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(ip) DO UPDATE SET lease_id=excluded.lease_id, client_mac=excluded.client_mac, "
+            "state='占用', at=excluded.at",
+            (lease["ip"], lease_id, mac, "占用", t_submit),
+        )
+        log(
+            conn,
+            "续租",
+            f"lease={lease_id} kind={kind} 锚点={mode} exp-old={exp_old} 提交={t_submit} "
+            f"租约秒={lease_sec} 新到期={new_expire}",
+        )
+        return {
+            "结果": "完成",
+            "租约ID": lease_id,
+            "种类": kind,
+            "锚点": mode,
+            "锚点档名": mode_label,
+            "exp-old": exp_old,
+            "提交时刻": t_submit,
+            "租约秒": lease_sec,
+            "锚点基": anchor_base,
+            "到期": new_expire,
+            "新到期": new_expire,
+        }
 
 
 def expire_reclaim(lease_id: int) -> dict:

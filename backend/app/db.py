@@ -72,7 +72,14 @@ def init_schema() -> None:
               kind TEXT NOT NULL,
               result TEXT NOT NULL,
               detail TEXT NOT NULL,
-              at TEXT NOT NULL
+              at TEXT NOT NULL,
+              anchor TEXT,
+              expire_old TEXT,
+              submit_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS renew_anchor(
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              mode TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS naks(
               id INTEGER PRIMARY KEY,
@@ -114,3 +121,12 @@ def init_schema() -> None:
             );
             '''
         )
+        # 旧库平滑迁移：续租锚点三列
+        ren_cols = {r["name"] for r in conn.execute("PRAGMA table_info(renewals)").fetchall()}
+        for col, decl in (
+            ("anchor", "TEXT"),
+            ("expire_old", "TEXT"),
+            ("submit_at", "TEXT"),
+        ):
+            if col not in ren_cols:
+                conn.execute(f"ALTER TABLE renewals ADD COLUMN {col} {decl}")

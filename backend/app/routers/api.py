@@ -31,6 +31,11 @@ class RenewBody(BaseModel):
     种类: str = "T1"
 
 
+class AnchorBody(BaseModel):
+    档位: str | None = None
+    mode: str | None = None
+
+
 class IdBody(BaseModel):
     ID: int
 
@@ -74,6 +79,22 @@ def leases():
 @router.get("/续租鼓")
 def renewals():
     return svc.list_renewals()
+
+
+@router.get("/续租鼓/锚点")
+def anchor_get():
+    return svc.get_anchor()
+
+
+@router.post("/续租鼓/锚点")
+def anchor_set(body: AnchorBody):
+    value = body.档位 if body.档位 is not None else body.mode
+    if value is None:
+        raise HTTPException(400, "缺少锚点档位")
+    try:
+        return svc.set_anchor(value)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/续租鼓/续")
